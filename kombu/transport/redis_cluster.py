@@ -65,8 +65,7 @@ class QoS(RedisQoS):
     def restore_unacked(self, client=None):
         with self.channel.conn_or_acquire(client) as client:
             for [tag, message] in self._delivered.items():
-                routing_key = message.delivery_info['routing_key']
-                self.restore_by_tag(tag, client=client, queue=routing_key)
+                self._restore_delivered(tag, message, client=client)
         self._delivered.clear()
 
     def ack(self, delivery_tag):
@@ -82,9 +81,37 @@ class QoS(RedisQoS):
     def reject(self, delivery_tag, requeue=False):
         message = self._delivered[delivery_tag]
         if requeue:
-            routing_key = message.delivery_info['routing_key']
-            self.restore_by_tag(delivery_tag, leftmost=True, queue=routing_key)
+            self._restore_delivered(delivery_tag, message, leftmost=True)
         self.ack(delivery_tag)
+
+    def _restore_delivered(self, delivery_tag, message, client=None,
+                           leftmost=False):
+        """Requeue a message this consumer holds, from its in-memory copy.
+
+        restore_by_tag reads the payload back from the unacked hash. That
+        read can go to a replica (the producer client is often a Redis proxy
+        with a replica read policy), and the hash entry may have been written
+        only milliseconds earlier: a consumer that is shutting down pops a
+        message from BRPOP, append() stores it, and reject() requeues it right
+        away. A lagging replica then returns nothing, the indices are removed
+        anyway, and the message is gone without a log line.
+
+        This consumer already has the payload, so it is not read back. HDEL
+        is a write and runs on the primary; its result tells whether this
+        consumer still owns the message. When it is 0, another consumer has
+        already restored the message after the visibility timeout (or it was
+        acked), so it is not pushed a second time.
+        """
+        delivery = message.delivery_info
+        exchange, routing_key = delivery['exchange'], delivery['routing_key']
+
+        with self.channel.conn_or_acquire(client) as client:
+            with client.pipeline() as pipe:
+                _, owned = self._remove_from_indices(
+                    delivery_tag, pipe, queue=routing_key).execute()
+            if owned:
+                self.channel._do_restore_message(
+                    message._raw, exchange, routing_key, client, leftmost)
 
     def _remove_from_indices(self, delivery_tag, pipe=None, queue=''):
         assert queue
