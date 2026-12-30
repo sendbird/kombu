@@ -501,3 +501,139 @@ def test_connections_are_scoped_to_channel(consumer):
     other.active_queues = ['queue']
     other.consumer_clients = [c.cluster]
     assert c.cycle._get_conns_for_channel(other)[0] is not c.conn
+
+
+# --- Requeue from the in-memory copy -------------------------------------
+#
+# A consumer that is shutting down pops a message from BRPOP after its
+# consumer was cancelled, stores it in the unacked hash and requeues it at
+# once ("Requeuing undeliverable message"). restore_by_tag used to read the
+# payload back with HGET. Behind a Redis proxy that reads from replicas, that
+# read could miss the write from a millisecond earlier, return None, and the
+# message was dropped while its indices were still removed.
+
+from kombu.transport.redis_cluster import QoS  # noqa: E402
+
+
+class _ReplicaLagPipe:
+    """A pipeline whose reads miss recent writes, like a lagging replica."""
+
+    def __init__(self, client):
+        self.client = client
+        self.results = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def hget(self, key, field):
+        self.client.hget_calls += 1
+        self.results.append(None)
+        return self
+
+    def zrem(self, key, member):
+        self.client.calls.append(('zrem', key, member))
+        self.results.append(1)
+        return self
+
+    def hdel(self, key, field):
+        self.client.calls.append(('hdel', key, field))
+        self.results.append(1 if field in self.client.owned else 0)
+        self.client.owned.discard(field)
+        return self
+
+    def execute(self):
+        results, self.results = self.results, []
+        return results
+
+
+class _ReplicaLagClient:
+    def __init__(self, owned):
+        self.owned = set(owned)
+        self.calls = []
+        self.hget_calls = 0
+
+    def pipeline(self):
+        return _ReplicaLagPipe(self)
+
+
+class _QoSChannel:
+    unacked_key = 'unacked.{{{queue}}}'
+    unacked_index_key = 'unacked_index.{{{queue}}}'
+    do_restore = False
+
+    def __init__(self, client):
+        self.client = client
+        self.restored = []
+
+    def conn_or_acquire(self, client=None):
+        from contextlib import nullcontext
+        return nullcontext(client or self.client)
+
+    def _do_restore_message(self, payload, exchange, routing_key, client,
+                            leftmost=False):
+        self.restored.append((payload, exchange, routing_key, leftmost))
+
+
+def _message(tag, queue='celery0'):
+    return SimpleNamespace(
+        delivery_tag=tag,
+        delivery_info={'exchange': '', 'routing_key': queue},
+        _raw={'body': tag, 'headers': {}, 'properties': {}},
+    )
+
+
+def _qos(owned, messages):
+    client = _ReplicaLagClient(owned)
+    channel = _QoSChannel(client)
+    qos = QoS(channel)
+    qos._on_collect.cancel()
+    for message in messages:
+        qos._delivered[message.delivery_tag] = message
+    return qos, channel, client
+
+
+def test_reject_requeues_from_memory_when_replica_lags():
+    message = _message('t1')
+    qos, channel, client = _qos({'t1'}, [message])
+
+    qos.reject('t1', requeue=True)
+
+    assert channel.restored == [(message._raw, '', 'celery0', True)]
+    assert client.hget_calls == 0
+    assert ('hdel', 'unacked.{celery0}', 't1') in client.calls
+
+
+def test_reject_does_not_requeue_a_message_it_no_longer_owns():
+    # Another consumer restored it after the visibility timeout (or it was
+    # acked): HDEL on the primary returns 0, so it is not pushed twice.
+    qos, channel, client = _qos(set(), [_message('t1')])
+
+    qos.reject('t1', requeue=True)
+
+    assert channel.restored == []
+
+
+def test_reject_without_requeue_only_removes_indices():
+    qos, channel, client = _qos({'t1'}, [_message('t1')])
+
+    qos.reject('t1', requeue=False)
+
+    assert channel.restored == []
+    assert ('hdel', 'unacked.{celery0}', 't1') in client.calls
+
+
+def test_restore_unacked_requeues_owned_messages_from_memory():
+    m1, m2, m3 = _message('t1'), _message('t2', 'celery3'), _message('t3')
+    qos, channel, client = _qos({'t1', 't2'}, [m1, m2, m3])
+
+    qos.restore_unacked()
+
+    assert channel.restored == [
+        (m1._raw, '', 'celery0', False),
+        (m2._raw, '', 'celery3', False),
+    ]
+    assert client.hget_calls == 0
+    assert not qos._delivered
